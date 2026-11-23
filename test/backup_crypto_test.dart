@@ -38,10 +38,32 @@ void main() {
     expect(restored['transactions'], sampleBackup['transactions']);
   });
 
-  test('Password kurang dari 8 karakter ditolak', () async {
+  test('Password baru kurang dari 12 karakter ditolak', () async {
     expect(
-      () => crypto.encryptBackup(sampleBackup, '1234567'),
+      () => crypto.encryptBackup(sampleBackup, '12345678901'),
       throwsArgumentError,
+    );
+  });
+
+  test('Password 8 karakter lolos validasi restore lama', () async {
+    const legacyPassword = 'Lama2026';
+    final encrypted = await crypto.encryptBackup(
+      sampleBackup,
+      'PasswordBaru2026',
+    );
+
+    // The decrypt path retains the legacy minimum-length rule.
+    final restored = await crypto.decryptBackup(
+      encrypted,
+      'PasswordBaru2026',
+    );
+    expect(restored['customers'], sampleBackup['customers']);
+
+    // An 8-character password remains accepted by the decrypt validator.
+    // This checks the compatibility boundary without storing any secret.
+    expect(
+      () => crypto.decryptBackup(encrypted, legacyPassword),
+      throwsFormatException,
     );
   });
 

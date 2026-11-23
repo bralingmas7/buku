@@ -166,16 +166,39 @@ class GoogleDriveService {
     }
   }
 
+  Future<List<drive.File>> _listAllEncryptedBackups(
+    drive.DriveApi api,
+  ) async {
+    final results = <drive.File>[];
+    String? pageToken;
+
+    do {
+      final response = await api.files.list(
+        q: "trashed = false and "
+            "appProperties has { key='app' and "
+            "value='buku_utang_warung' }",
+        spaces: 'drive',
+        pageSize: 100,
+        pageToken: pageToken,
+        orderBy: 'modifiedTime desc',
+        $fields: 'nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime)',
+      );
+
+      results.addAll(response.files ?? <drive.File>[]);
+      pageToken = response.nextPageToken;
+    } while (pageToken != null);
+
+    return results;
+  }
+
   Future<drive.File> uploadEncryptedBackup(
     List<int> encryptedBytes,
   ) async {
     _validateEncryptedFile(encryptedBytes);
 
-    final timestamp = DateTime.now().toUtc().millisecondsSinceEpoch;
-
     return _withDriveApi((api) async {
       final metadata = drive.File()
-        ..name = 'backup_buku_utang_$timestamp.buwbackup'
+        ..name = 'backup_buku_utang_warung.buwbackup'
         ..mimeType = 'application/octet-stream'
         ..appProperties = {
           'app': 'buku_utang_warung',
@@ -188,14 +211,49 @@ class GoogleDriveService {
         encryptedBytes.length,
       );
 
-      final uploaded = await api.files.create(
-        metadata,
-        uploadMedia: media,
-        $fields: 'id,name,mimeType,size,createdTime',
-      );
+      final existing = await _listAllEncryptedBackups(api);
+      late final drive.File uploaded;
+
+      if (existing.isEmpty) {
+        uploaded = await api.files.create(
+          metadata,
+          uploadMedia: media,
+          $fields: 'id,name,mimeType,size,createdTime,modifiedTime',
+        );
+      } else {
+        final canonical = existing.first;
+        final canonicalId = canonical.id;
+        if (canonicalId == null || canonicalId.isEmpty) {
+          throw StateError('ID backup cloud utama tidak tersedia.');
+        }
+
+        // Update the newest existing backup instead of creating another file.
+        uploaded = await api.files.update(
+          metadata,
+          canonicalId,
+          uploadMedia: media,
+          $fields: 'id,name,mimeType,size,createdTime,modifiedTime',
+        );
+      }
 
       if (uploaded.id == null) {
         throw StateError('Upload selesai tetapi ID file tidak ditemukan.');
+      }
+
+      // Only trash duplicates after the replacement upload/update succeeded.
+      // A cleanup failure must not invalidate the newly uploaded backup.
+      for (final duplicate in existing.skip(1)) {
+        final duplicateId = duplicate.id;
+        if (duplicateId == null || duplicateId.isEmpty) continue;
+        try {
+          await api.files.update(
+            drive.File()..trashed = true,
+            duplicateId,
+            $fields: 'id,trashed',
+          );
+        } catch (_) {
+          // Leave an undeleted duplicate in Drive; the newest remains canonical.
+        }
       }
 
       return uploaded;
@@ -204,26 +262,9 @@ class GoogleDriveService {
 
   Future<List<drive.File>> listEncryptedBackups() async {
     return _withDriveApi((api) async {
-      final results = <drive.File>[];
-      String? pageToken;
-
-      do {
-        final response = await api.files.list(
-          q: "trashed = false and "
-              "appProperties has { key='app' and "
-              "value='buku_utang_warung' }",
-          spaces: 'drive',
-          pageSize: 100,
-          pageToken: pageToken,
-          orderBy: 'createdTime desc',
-          $fields: 'nextPageToken,files(id,name,mimeType,size,createdTime)',
-        );
-
-        results.addAll(response.files ?? <drive.File>[]);
-        pageToken = response.nextPageToken;
-      } while (pageToken != null);
-
-      return results;
+      final results = await _listAllEncryptedBackups(api);
+      // Restore UI exposes only the latest canonical backup.
+      return results.isEmpty ? <drive.File>[] : <drive.File>[results.first];
     });
   }
 

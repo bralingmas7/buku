@@ -8,6 +8,7 @@ import 'package:google_sign_in/google_sign_in.dart';
 
 import '../db.dart';
 import '../services/backup_crypto_service.dart';
+import '../services/backup_credential_service.dart';
 import '../services/backup_status.dart';
 import '../services/google_drive_service.dart';
 import '../services/shop_message_settings.dart';
@@ -172,6 +173,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     try {
       await GoogleDriveService.instance.signOut();
+      await BackupCredentialService.instance.clearPassword();
 
       if (!mounted) return;
       setState(() => _googleEmail = null);
@@ -309,13 +311,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     controller: passwordController,
                     obscureText: true,
                     autofocus: true,
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       labelText: 'Password backup',
-                      helperText: 'Minimal 8 karakter',
+                      helperText: confirm
+                          ? 'Minimal 12 karakter untuk password baru'
+                          : 'Minimal 8 karakter untuk kompatibilitas backup lama',
                     ),
                     validator: (value) {
-                      if ((value ?? '').runes.length < 8) {
-                        return 'Password minimal 8 karakter.';
+                      final minimumLength = confirm
+                          ? BackupCryptoService.minimumPasswordLength
+                          : 8;
+                      if ((value ?? '').runes.length < minimumLength) {
+                        return 'Password minimal $minimumLength karakter.';
                       }
                       return null;
                     },
@@ -347,7 +354,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   const SizedBox(height: 8),
                   const Text(
                     'Password ini berbeda dari password Google. '
-                    'Aplikasi tidak menyimpan password ini. '
+                    'Setelah berhasil diverifikasi, password disimpan aman '
+                    'di perangkat ini. Password tidak dikirim ke Google Drive. '
                     'Jika lupa, backup tidak dapat dipulihkan.',
                     style: TextStyle(fontSize: 12),
                   ),
@@ -397,8 +405,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
         setState(() => _googleEmail = email);
       }
 
-      final password = await _askCloudPassword(confirm: true);
-      if (password == null || !mounted) return;
+      var password = await BackupCredentialService.instance.readPassword();
+
+      // Upgrade any legacy 8-11 character saved password before creating
+      // a new backup. Old backups remain decryptable with their old password.
+      if (password == null ||
+          password.runes.length < BackupCryptoService.minimumPasswordLength) {
+        password = await _askCloudPassword(confirm: true);
+        if (password == null || !mounted) return;
+        await BackupCredentialService.instance.savePassword(password);
+      }
 
       final revision = BackupStatus.instance.revision;
       final data = await AppDb.instance.exportBackup();
@@ -439,46 +455,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return;
       }
 
-      final selectedIndex = await showDialog<int>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: const Text('Pilih backup cloud'),
-          content: SizedBox(
-            width: double.maxFinite,
-            child: ListView(
-              shrinkWrap: true,
-              children: [
-                for (var i = 0; i < files.length; i++)
-                  ListTile(
-                    leading: const Icon(Icons.cloud_download_outlined),
-                    title: Text(files[i].name ?? 'Backup tanpa nama'),
-                    subtitle: Text(
-                      files[i].createdTime?.toLocal().toString() ??
-                          'Waktu tidak tersedia',
-                    ),
-                    onTap: () => Navigator.pop(dialogContext, i),
-                  ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('Batal'),
-            ),
-          ],
-        ),
-      );
-
-      if (selectedIndex == null || !mounted) return;
-
-      final selectedFile = files[selectedIndex];
+      // Drive service returns only the newest canonical backup.
+      final selectedFile = files.first;
       final fileId = selectedFile.id;
       if (fileId == null || fileId.isEmpty) {
         throw StateError('ID backup Google Drive tidak tersedia.');
       }
 
-      final password = await _askCloudPassword(confirm: false);
+      var password = await BackupCredentialService.instance.readPassword();
+      final needsSecureSave = password == null;
+
+      if (password == null) {
+        password = await _askCloudPassword(confirm: false);
+      }
       if (password == null || !mounted) return;
 
       final encrypted =
@@ -489,6 +478,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
         encrypted,
         password,
       );
+
+      // Save only after the password successfully decrypts a valid backup.
+      if (needsSecureSave) {
+        await BackupCredentialService.instance.savePassword(password);
+      }
 
       AppDb.validateBackupData(decoded);
 
@@ -752,9 +746,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ],
                   const SizedBox(height: 8),
                   const Text(
-                    'Backup cloud dienkripsi sebelum dikirim. '
-                    'Gunakan password backup khusus dan ingat password tersebut '
-                    'untuk memulihkan data.',
+                    'Backup cloud dienkripsi AES-256-GCM sebelum dikirim. '
+                    'Password baru minimal 12 karakter dan disimpan aman di '
+                    'perangkat ini. Perangkat baru tetap memerlukan password '
+                    'untuk restore.',
                     style: TextStyle(fontSize: 12),
                   ),
                 ],

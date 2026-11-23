@@ -1,10 +1,23 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'screens/home_screen.dart';
+import 'services/google_drive_service.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const BukuUtangApp());
+
+  // Restore Google session without delaying offline-first app startup.
+  unawaited(
+    GoogleDriveService.instance.restoreAccount().then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stack) {
+        debugPrint('Pemulihan sesi Google saat startup gagal: $error');
+      },
+    ),
+  );
 }
 
 class BukuUtangApp extends StatelessWidget {

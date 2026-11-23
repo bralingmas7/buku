@@ -9,7 +9,8 @@ class BackupCryptoService {
 
   static final BackupCryptoService instance = BackupCryptoService._();
 
-  static const int minimumPasswordLength = 8;
+  static const int minimumPasswordLength = 12;
+  static const int _legacyMinimumPasswordLength = 8;
   static const int _version = 1;
   static const int _iterations = 310000;
   static const int _maximumEncryptedBytes = 100 * 1024 * 1024;
@@ -26,10 +27,13 @@ class BackupCryptoService {
 
   final AesGcm _cipher = AesGcm.with256bits();
 
-  void _validatePassword(String password) {
-    if (password.runes.length < minimumPasswordLength) {
+  void _validatePassword(
+    String password, {
+    int minimumLength = minimumPasswordLength,
+  }) {
+    if (password.runes.length < minimumLength) {
       throw ArgumentError(
-        'Password backup minimal $minimumPasswordLength karakter.',
+        'Password backup minimal $minimumLength karakter.',
       );
     }
   }
@@ -77,7 +81,11 @@ class BackupCryptoService {
     List<int> encryptedBytes,
     String password,
   ) async {
-    _validatePassword(password);
+    // Backups created by older app versions allowed 8-character passwords.
+    _validatePassword(
+      password,
+      minimumLength: _legacyMinimumPasswordLength,
+    );
 
     if (encryptedBytes.isEmpty ||
         encryptedBytes.length > _maximumEncryptedBytes) {

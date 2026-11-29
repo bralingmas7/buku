@@ -30,6 +30,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _googleEmail;
   String _googleRestoreStatus = 'Belum diperiksa';
   StreamSubscription<GoogleSignInAccount?>? _googleAccountSubscription;
+  bool _rotationRecoveryRunning = false;
 
   @override
   void initState() {
@@ -121,6 +122,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 : 'BELUM_TERHUBUNG';
         _googleRestoreStatus = '$base | ${google.restoreDiagnostic}';
       });
+      if (account != null) {
+        await _recoverPendingCloudPasswordRotation();
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -142,6 +146,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (!mounted) return;
       setState(() => _googleEmail = email);
       _message('Google Drive berhasil terhubung: $email');
+      await _recoverPendingCloudPasswordRotation();
     } catch (e) {
       _message('Koneksi Google gagal: $e');
     } finally {
@@ -160,6 +165,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (!mounted) return;
       setState(() => _googleEmail = email);
       _message('Akun Google berhasil diganti: $email');
+      await _recoverPendingCloudPasswordRotation();
     } catch (e) {
       _message('Ganti akun gagal: $e');
     } finally {
@@ -173,7 +179,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     try {
       await GoogleDriveService.instance.signOut();
-      await BackupCredentialService.instance.clearPassword();
 
       if (!mounted) return;
       setState(() => _googleEmail = null);
@@ -399,6 +404,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() => _busy = true);
 
     try {
+      if (await _blockIfCloudRotationPending()) return;
       if (GoogleDriveService.instance.account == null) {
         final email = await GoogleDriveService.instance.connectAndTest();
         if (!mounted) return;
@@ -406,14 +412,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
       }
 
       var password = await BackupCredentialService.instance.readPassword();
+      var savePasswordAfterUpload = false;
 
-      // Upgrade any legacy 8-11 character saved password before creating
-      // a new backup. Old backups remain decryptable with their old password.
-      if (password == null ||
+      if (password != null &&
           password.runes.length < BackupCryptoService.minimumPasswordLength) {
+        _message(
+          'Password lama perlu diperbarui melalui Ganti Password Backup.',
+        );
+        return;
+      }
+
+      if (password == null) {
+        final existing =
+            await GoogleDriveService.instance.listEncryptedBackups();
+
+        if (existing.isNotEmpty) {
+          _message(
+            'Backup cloud sudah ada, tetapi password belum tersimpan. '
+            'Gunakan Pulihkan atau Ganti Password Backup terlebih dahulu.',
+          );
+          return;
+        }
+
         password = await _askCloudPassword(confirm: true);
         if (password == null || !mounted) return;
-        await BackupCredentialService.instance.savePassword(password);
+        savePasswordAfterUpload = true;
       }
 
       final revision = BackupStatus.instance.revision;
@@ -424,10 +447,416 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final uploaded =
           await GoogleDriveService.instance.uploadEncryptedBackup(encrypted);
 
+      if (savePasswordAfterUpload) {
+        try {
+          await BackupCredentialService.instance.savePassword(password);
+        } catch (e) {
+          _message(
+            'Backup berhasil diunggah (${uploaded.name}), tetapi password '
+            'belum tersimpan di HP. Simpan password yang tadi dimasukkan '
+            'dengan aman. Detail: $e',
+          );
+          return;
+        }
+      }
+
       await BackupStatus.instance.markBackedUp(revision);
       _message('Backup terenkripsi berhasil diunggah: ${uploaded.name}');
     } catch (e) {
       _message('Backup Google Drive gagal: $e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+
+  Future<bool> _blockIfCloudRotationPending() async {
+    try {
+      final journal =
+          await BackupCredentialService.instance.readRotationJournal();
+      if (journal == null) return false;
+
+      _message(
+        'Masih ada proses pergantian password backup yang belum selesai. '
+        'Hubungkan akun Google yang sama seperti saat proses rotasi, '
+        'lalu buka kembali Pengaturan untuk pemulihan otomatis.',
+      );
+      return true;
+    } catch (e) {
+      _message(
+        'Jurnal rotasi tidak dapat dibaca. Demi keamanan, operasi backup '
+        'dan restore dihentikan. Detail: $e',
+      );
+      return true;
+    }
+  }
+
+  Future<void> _recoverPendingCloudPasswordRotation() async {
+    if (_rotationRecoveryRunning) return;
+    _rotationRecoveryRunning = true;
+
+    try {
+      final credentials = BackupCredentialService.instance;
+      final journal = await credentials.readRotationJournal();
+      if (journal == null) return;
+
+      if (GoogleDriveService.instance.account == null) {
+        _message(
+          'Ada rotasi password yang tertunda. Hubungkan akun Google '
+          'yang sama seperti saat rotasi dilakukan.',
+        );
+        return;
+      }
+
+      final oldFileId = journal['oldFileId'] as String;
+      final newFileId = journal['newFileId'] as String;
+      final oldPassword = journal['oldPassword'] as String;
+      final newPassword = journal['newPassword'] as String;
+
+      final drive = GoogleDriveService.instance;
+      final oldMeta = await drive.getEncryptedBackupMetadata(oldFileId);
+      final newMeta = await drive.getEncryptedBackupMetadata(newFileId);
+
+      final oldProps = oldMeta.appProperties ?? <String, String>{};
+      final newProps = newMeta.appProperties ?? <String, String>{};
+
+      final oldCanonical = oldMeta.trashed != true &&
+          oldProps['app'] == 'buku_utang_warung' &&
+          oldProps['format'] == 'encrypted_backup';
+      final newCanonical = newMeta.trashed != true &&
+          newProps['app'] == 'buku_utang_warung' &&
+          newProps['format'] == 'encrypted_backup';
+      final newStaging = newMeta.trashed != true &&
+          newProps['app'] == 'buku_utang_warung_staging' &&
+          newProps['format'] == 'encrypted_backup_staging';
+
+      if (newCanonical) {
+        final encrypted = await drive.downloadEncryptedBackup(newFileId);
+        final decoded = await BackupCryptoService.instance.decryptBackup(
+          encrypted,
+          newPassword,
+        );
+        AppDb.validateBackupData(decoded);
+
+        if (!oldCanonical && oldMeta.trashed != true) {
+          throw StateError(
+            'Status backup lama tidak sesuai. Kedua file dan jurnal dipertahankan.',
+          );
+        }
+
+        // Bandingkan isi backup lama dan baru sebelum menyimpan password
+        // atau membuang backup lama yang masih aktif.
+        if (oldCanonical) {
+          final oldEncrypted =
+              await drive.downloadEncryptedBackup(oldFileId);
+          final oldDecoded =
+              await BackupCryptoService.instance.decryptBackup(
+            oldEncrypted,
+            oldPassword,
+          );
+          AppDb.validateBackupData(oldDecoded);
+
+          if (jsonEncode(oldDecoded) != jsonEncode(decoded)) {
+            throw StateError(
+              'Isi backup baru berbeda dari backup lama. '
+              'Kedua file dan jurnal dipertahankan untuk pemeriksaan.',
+            );
+          }
+        }
+
+        await credentials.savePassword(newPassword);
+
+        if (oldCanonical) {
+          await drive.trashEncryptedBackup(oldFileId);
+          final checkedOld = await drive.getEncryptedBackupMetadata(oldFileId);
+          if (checkedOld.trashed != true) {
+            throw StateError(
+              'Backup baru aktif, tetapi backup lama belum terkonfirmasi masuk sampah.',
+            );
+          }
+        }
+
+        await credentials.saveRotationJournal(
+          oldFileId: oldFileId,
+          newFileId: newFileId,
+          oldPassword: oldPassword,
+          newPassword: newPassword,
+          phase: 'oldTrashed',
+        );
+        await credentials.clearRotationJournal();
+
+        _message(
+          'Pemulihan rotasi selesai: backup baru terverifikasi dan password baru tersimpan.',
+        );
+        return;
+      }
+
+      if (oldCanonical && (newStaging || newMeta.trashed == true)) {
+        final encrypted = await drive.downloadEncryptedBackup(oldFileId);
+        final decoded = await BackupCryptoService.instance.decryptBackup(
+          encrypted,
+          oldPassword,
+        );
+        AppDb.validateBackupData(decoded);
+
+        await credentials.savePassword(oldPassword);
+
+        if (newStaging) {
+          await drive.trashEncryptedBackup(newFileId);
+          final checkedNew = await drive.getEncryptedBackupMetadata(newFileId);
+          if (checkedNew.trashed != true) {
+            throw StateError(
+              'File staging belum terkonfirmasi masuk sampah. Jurnal dipertahankan.',
+            );
+          }
+        }
+
+        await credentials.clearRotationJournal();
+        _message(
+          'Rotasi dibatalkan dengan aman. Backup lama tetap aktif dan password lama dipulihkan.',
+        );
+        return;
+      }
+
+      throw StateError(
+        'Status kedua file Drive tidak cocok dengan skenario aman. '
+        'Tidak ada file yang dihapus dan jurnal tetap disimpan.',
+      );
+    } catch (e) {
+      _message(
+        'Pemulihan rotasi belum dapat diselesaikan. Jangan hapus atau '
+        'mengubah file Drive maupun password. Jurnal tetap dipertahankan. '
+        'Detail: $e',
+      );
+    } finally {
+      _rotationRecoveryRunning = false;
+    }
+  }
+
+  Future<void> _rotateCloudPassword() async {
+    if (_busy || _googleEmail == null) return;
+
+    setState(() => _busy = true);
+
+    String? stagedFileId;
+    bool journalCreated = false;
+
+    try {
+      if (await _blockIfCloudRotationPending()) return;
+      if (GoogleDriveService.instance.account == null) {
+        final email =
+            await GoogleDriveService.instance.connectAndTest();
+        if (!mounted) return;
+        setState(() => _googleEmail = email);
+      }
+
+      final files =
+          await GoogleDriveService.instance.listEncryptedBackups();
+      if (files.isEmpty) {
+        _message('Belum ada backup cloud yang bisa diganti kuncinya.');
+        return;
+      }
+
+      final oldFileId = files.first.id;
+      if (oldFileId == null || oldFileId.isEmpty) {
+        throw StateError('ID backup lama tidak tersedia.');
+      }
+
+      final oldMeta = await GoogleDriveService.instance
+          .getEncryptedBackupMetadata(oldFileId);
+      final oldProps = oldMeta.appProperties ?? <String, String>{};
+      if (oldMeta.trashed == true ||
+          oldProps['app'] != 'buku_utang_warung' ||
+          oldProps['format'] != 'encrypted_backup') {
+        throw StateError('Backup lama bukan file kanonis yang aktif.');
+      }
+
+      final oldEncrypted =
+          await GoogleDriveService.instance.downloadEncryptedBackup(oldFileId);
+
+      var oldPassword =
+          await BackupCredentialService.instance.readPassword();
+      Map<String, dynamic>? originalData;
+
+      if (oldPassword != null) {
+        try {
+          originalData = await BackupCryptoService.instance.decryptBackup(
+            oldEncrypted,
+            oldPassword,
+          );
+          AppDb.validateBackupData(originalData);
+        } catch (_) {
+          originalData = null;
+        }
+      }
+
+      if (originalData == null) {
+        oldPassword = await _askCloudPassword(confirm: false);
+        if (oldPassword == null || !mounted) return;
+        originalData = await BackupCryptoService.instance.decryptBackup(
+          oldEncrypted,
+          oldPassword,
+        );
+        AppDb.validateBackupData(originalData);
+      }
+
+      final verifiedOldPassword = oldPassword;
+      if (verifiedOldPassword == null) {
+        throw StateError('Password backup lama tidak tersedia.');
+      }
+
+      final newPassword = await _askCloudPassword(confirm: true);
+      if (newPassword == null || !mounted) return;
+
+      final newEncrypted =
+          await BackupCryptoService.instance.encryptBackup(
+        originalData,
+        newPassword,
+      );
+
+      final uploaded = await GoogleDriveService.instance
+          .createEncryptedBackupVersion(newEncrypted);
+      stagedFileId = uploaded.id;
+      if (stagedFileId == null || stagedFileId!.isEmpty) {
+        throw StateError('ID backup staging tidak tersedia.');
+      }
+
+      await BackupCredentialService.instance.saveRotationJournal(
+        oldFileId: oldFileId,
+        newFileId: stagedFileId!,
+        oldPassword: verifiedOldPassword,
+        newPassword: newPassword,
+        phase: 'stagingCreated',
+      );
+      journalCreated = true;
+
+      final downloadedNew = await GoogleDriveService.instance
+          .downloadEncryptedBackup(stagedFileId!);
+      final verifiedData =
+          await BackupCryptoService.instance.decryptBackup(
+        downloadedNew,
+        newPassword,
+      );
+      AppDb.validateBackupData(verifiedData);
+
+      if (jsonEncode(verifiedData) != jsonEncode(originalData)) {
+        throw StateError('Isi backup baru tidak sama dengan backup lama.');
+      }
+
+      await BackupCredentialService.instance.saveRotationJournal(
+        oldFileId: oldFileId,
+        newFileId: stagedFileId!,
+        oldPassword: verifiedOldPassword,
+        newPassword: newPassword,
+        phase: 'stagingVerified',
+      );
+
+      await BackupCredentialService.instance.savePassword(newPassword);
+      await BackupCredentialService.instance.saveRotationJournal(
+        oldFileId: oldFileId,
+        newFileId: stagedFileId!,
+        oldPassword: verifiedOldPassword,
+        newPassword: newPassword,
+        phase: 'newPasswordSaved',
+      );
+
+      await GoogleDriveService.instance
+          .activateEncryptedBackupVersion(stagedFileId!);
+
+      final activated = await GoogleDriveService.instance
+          .getEncryptedBackupMetadata(stagedFileId!);
+      final activatedProps =
+          activated.appProperties ?? <String, String>{};
+      if (activated.trashed == true ||
+          activatedProps['app'] != 'buku_utang_warung' ||
+          activatedProps['format'] != 'encrypted_backup') {
+        throw StateError(
+          'Aktivasi belum terkonfirmasi. Jurnal rotasi dipertahankan.',
+        );
+      }
+
+      await BackupCredentialService.instance.saveRotationJournal(
+        oldFileId: oldFileId,
+        newFileId: stagedFileId!,
+        oldPassword: verifiedOldPassword,
+        newPassword: newPassword,
+        phase: 'newActivated',
+      );
+
+      await GoogleDriveService.instance.trashEncryptedBackup(oldFileId);
+      final oldAfterTrash = await GoogleDriveService.instance
+          .getEncryptedBackupMetadata(oldFileId);
+      if (oldAfterTrash.trashed != true) {
+        throw StateError(
+          'Backup baru aktif, tetapi backup lama belum terkonfirmasi masuk sampah.',
+        );
+      }
+
+      await BackupCredentialService.instance.saveRotationJournal(
+        oldFileId: oldFileId,
+        newFileId: stagedFileId!,
+        oldPassword: verifiedOldPassword,
+        newPassword: newPassword,
+        phase: 'oldTrashed',
+      );
+      await BackupCredentialService.instance.clearRotationJournal();
+
+      _message('Password backup berhasil diganti dan diverifikasi.');
+    } catch (e) {
+      if (journalCreated) {
+        _message(
+          'Proses rotasi belum selesai. Kedua file dan jurnal dipertahankan '
+          'agar dapat dipulihkan saat akun Google yang sama terhubung kembali. '
+          'Jangan hapus file Drive atau mengubah password. Detail: $e',
+        );
+      } else {
+        _message(
+          'Ganti password backup gagal. Backup lama tetap dipertahankan. '
+          'Jika file staging sempat dibuat, file itu dibiarkan untuk pemeriksaan. '
+          'Detail: $e',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _clearSavedCloudPassword() async {
+    if (_busy) return;
+
+    setState(() => _busy = true);
+
+    try {
+      if (await _blockIfCloudRotationPending()) return;
+
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Hapus password dari HP?'),
+          content: const Text(
+            'Tindakan ini hanya menghapus password tersimpan di perangkat. '
+            'Backup Google Drive tidak berubah dan tetap memakai password lama. '
+            'Saat restore berikutnya, password lama harus dimasukkan kembali.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Batal'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Hapus dari HP'),
+            ),
+          ],
+        ),
+      );
+
+      if (confirmed != true || !mounted) return;
+
+      await BackupCredentialService.instance.clearPassword();
+      _message('Password tersimpan di HP berhasil dihapus.');
+    } catch (e) {
+      _message('Gagal menghapus password dari HP: $e');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -439,6 +868,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() => _busy = true);
 
     try {
+      if (await _blockIfCloudRotationPending()) return;
       if (GoogleDriveService.instance.account == null) {
         final email = await GoogleDriveService.instance.connectAndTest();
         if (!mounted) return;
@@ -479,12 +909,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
         password,
       );
 
-      // Save only after the password successfully decrypts a valid backup.
+      // Validasi struktur backup sebelum menyimpan password.
+      AppDb.validateBackupData(decoded);
+
       if (needsSecureSave) {
         await BackupCredentialService.instance.savePassword(password);
       }
-
-      AppDb.validateBackupData(decoded);
 
       final customerCount = (decoded['customers'] as List).length;
       final transactionCount = (decoded['transactions'] as List).length;
@@ -741,6 +1171,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         onPressed: _busy ? null : _cloudRestore,
                         icon: const Icon(Icons.cloud_download_outlined),
                         label: const Text('Pulihkan dari Google Drive'),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: _busy ? null : _rotateCloudPassword,
+                        icon: const Icon(Icons.password),
+                        label: const Text('Ganti Password Backup'),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    SizedBox(
+                      width: double.infinity,
+                      child: TextButton.icon(
+                        onPressed: _busy ? null : _clearSavedCloudPassword,
+                        icon: const Icon(Icons.key_off),
+                        label: const Text('Hapus Password Tersimpan dari HP'),
                       ),
                     ),
                   ],

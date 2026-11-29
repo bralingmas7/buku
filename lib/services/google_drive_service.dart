@@ -191,7 +191,8 @@ class GoogleDriveService {
     return results;
   }
 
-  Future<drive.File> uploadEncryptedBackup(
+  // Membuat versi backup baru tanpa menimpa backup lama.
+  Future<drive.File> createEncryptedBackupVersion(
     List<int> encryptedBytes,
   ) async {
     _validateEncryptedFile(encryptedBytes);
@@ -201,8 +202,8 @@ class GoogleDriveService {
         ..name = 'backup_buku_utang_warung.buwbackup'
         ..mimeType = 'application/octet-stream'
         ..appProperties = {
-          'app': 'buku_utang_warung',
-          'format': 'encrypted_backup',
+          'app': 'buku_utang_warung_staging',
+          'format': 'encrypted_backup_staging',
           'version': '1',
         };
 
@@ -211,53 +212,145 @@ class GoogleDriveService {
         encryptedBytes.length,
       );
 
-      final existing = await _listAllEncryptedBackups(api);
-      late final drive.File uploaded;
+      final uploaded = await api.files.create(
+        metadata,
+        uploadMedia: media,
+        $fields: 'id,name,mimeType,size,createdTime,modifiedTime',
+      );
 
-      if (existing.isEmpty) {
-        uploaded = await api.files.create(
-          metadata,
-          uploadMedia: media,
-          $fields: 'id,name,mimeType,size,createdTime,modifiedTime',
-        );
-      } else {
-        final canonical = existing.first;
-        final canonicalId = canonical.id;
-        if (canonicalId == null || canonicalId.isEmpty) {
-          throw StateError('ID backup cloud utama tidak tersedia.');
-        }
-
-        // Update the newest existing backup instead of creating another file.
-        uploaded = await api.files.update(
-          metadata,
-          canonicalId,
-          uploadMedia: media,
-          $fields: 'id,name,mimeType,size,createdTime,modifiedTime',
-        );
-      }
-
-      if (uploaded.id == null) {
-        throw StateError('Upload selesai tetapi ID file tidak ditemukan.');
-      }
-
-      // Only trash duplicates after the replacement upload/update succeeded.
-      // A cleanup failure must not invalidate the newly uploaded backup.
-      for (final duplicate in existing.skip(1)) {
-        final duplicateId = duplicate.id;
-        if (duplicateId == null || duplicateId.isEmpty) continue;
-        try {
-          await api.files.update(
-            drive.File()..trashed = true,
-            duplicateId,
-            $fields: 'id,trashed',
-          );
-        } catch (_) {
-          // Leave an undeleted duplicate in Drive; the newest remains canonical.
-        }
+      if (uploaded.id == null || uploaded.id!.isEmpty) {
+        throw StateError('ID backup baru tidak ditemukan.');
       }
 
       return uploaded;
     });
+  }
+
+  // Memindahkan backup lama/versi gagal ke sampah, bukan menghapus permanen.
+  // Mengaktifkan staging setelah file baru lolos verifikasi.
+  Future<void> activateEncryptedBackupVersion(String fileId) async {
+    if (fileId.trim().isEmpty) {
+      throw ArgumentError('ID file backup kosong.');
+    }
+
+    await _withDriveApi((api) async {
+      await api.files.update(
+        drive.File()
+          ..appProperties = {
+            'app': 'buku_utang_warung',
+            'format': 'encrypted_backup',
+            'version': '1',
+          },
+        fileId,
+        $fields: 'id,appProperties',
+      );
+    });
+  }
+
+  // Mengembalikan file aktif ke status staging.
+  // Dipakai saat aktivasi gagal atau hasil aktivasi tidak pasti.
+  Future<void> deactivateEncryptedBackupVersion(String fileId) async {
+    if (fileId.trim().isEmpty) {
+      throw ArgumentError('ID file backup kosong.');
+    }
+
+    await _withDriveApi((api) async {
+      await api.files.update(
+        drive.File()
+          ..appProperties = {
+            'app': 'buku_utang_warung_staging',
+            'format': 'encrypted_backup_staging',
+            'version': '1',
+          },
+        fileId,
+        $fields: 'id,appProperties',
+      );
+    });
+  }
+
+  // Membaca status file berdasarkan ID untuk memastikan hasil
+  // aktivasi atau pemindahan ke sampah benar-benar terjadi.
+  Future<drive.File> getEncryptedBackupMetadata(String fileId) async {
+    if (fileId.trim().isEmpty) {
+      throw ArgumentError('ID file backup kosong.');
+    }
+
+    return _withDriveApi((api) async {
+      return await api.files.get(
+        fileId,
+        $fields: 'id,name,appProperties,trashed,modifiedTime',
+      );
+    });
+  }
+
+  Future<void> trashEncryptedBackup(String fileId) async {
+    if (fileId.trim().isEmpty) {
+      throw ArgumentError('ID file backup kosong.');
+    }
+
+    await _withDriveApi((api) async {
+      await api.files.update(
+        drive.File()..trashed = true,
+        fileId,
+        $fields: 'id,trashed',
+      );
+    });
+  }
+
+  Future<drive.File> uploadEncryptedBackup(
+    List<int> encryptedBytes,
+  ) async {
+    _validateEncryptedFile(encryptedBytes);
+
+    final existing = await _withDriveApi(
+      (api) => _listAllEncryptedBackups(api),
+    );
+
+    final uploaded = await createEncryptedBackupVersion(encryptedBytes);
+    final newFileId = uploaded.id;
+
+    if (newFileId == null || newFileId.isEmpty) {
+      throw StateError('ID backup staging tidak tersedia.');
+    }
+
+    final downloaded = await downloadEncryptedBackup(newFileId);
+    _validateEncryptedFile(downloaded);
+
+    if (utf8.decode(downloaded) != utf8.decode(encryptedBytes)) {
+      throw StateError(
+        'Verifikasi backup staging gagal. Backup lama tetap dipertahankan.',
+      );
+    }
+
+    await activateEncryptedBackupVersion(newFileId);
+
+    final activated = await getEncryptedBackupMetadata(newFileId);
+
+    if (activated.trashed == true ||
+        activated.appProperties?['app'] != 'buku_utang_warung' ||
+        activated.appProperties?['format'] != 'encrypted_backup' ||
+        activated.appProperties?['version'] != '1') {
+      throw StateError(
+        'Aktivasi backup baru belum terverifikasi. Backup lama tetap dipertahankan.',
+      );
+    }
+
+    for (final oldFile in existing) {
+      final oldId = oldFile.id;
+      if (oldId == null || oldId.isEmpty || oldId == newFileId) {
+        continue;
+      }
+
+      try {
+        await trashEncryptedBackup(oldId);
+        final status = await getEncryptedBackupMetadata(oldId);
+        if (status.trashed != true) continue;
+      } catch (_) {
+        // Backup baru tetap aktif meskipun pembersihan lama gagal.
+      }
+    }
+
+    return uploaded;
   }
 
   Future<List<drive.File>> listEncryptedBackups() async {

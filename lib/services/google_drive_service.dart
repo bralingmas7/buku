@@ -276,10 +276,18 @@ class GoogleDriveService {
     }
 
     return _withDriveApi((api) async {
-      return await api.files.get(
+      final response = await api.files.get(
         fileId,
         $fields: 'id,name,appProperties,trashed,modifiedTime',
       );
+
+      if (response is! drive.File) {
+        throw StateError(
+          'Google Drive tidak mengembalikan metadata file.',
+        );
+      }
+
+      return response;
     });
   }
 

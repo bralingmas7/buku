@@ -10,6 +10,7 @@ import '../db.dart';
 import '../services/backup_crypto_service.dart';
 import '../services/backup_credential_service.dart';
 import '../services/backup_status.dart';
+import '../services/cloud_auto_backup_service.dart';
 import '../services/google_drive_service.dart';
 import '../services/shop_message_settings.dart';
 
@@ -585,6 +586,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         );
         await credentials.clearRotationJournal();
 
+        // Lanjutkan backup jika masih ada perubahan tertunda.
+        CloudAutoBackupService.instance.requestBackup();
+
         _message(
           'Pemulihan rotasi selesai: backup baru terverifikasi dan password baru tersimpan.',
         );
@@ -612,6 +616,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         }
 
         await credentials.clearRotationJournal();
+
+        // Lanjutkan backup jika masih ada perubahan tertunda.
+        CloudAutoBackupService.instance.requestBackup();
         _message(
           'Rotasi dibatalkan dengan aman. Backup lama tetap aktif dan password lama dipulihkan.',
         );
@@ -800,6 +807,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         phase: 'oldTrashed',
       );
       await BackupCredentialService.instance.clearRotationJournal();
+
+      // Lanjutkan backup jika masih ada perubahan tertunda.
+      CloudAutoBackupService.instance.requestBackup();
 
       _message('Password backup berhasil diganti dan diverifikasi.');
     } catch (e) {
@@ -1082,7 +1092,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     leading: Icon(Icons.cloud_outlined),
                     title: Text('Google Drive'),
                     subtitle: Text(
-                      'Hubungkan akun Google untuk menyiapkan backup cloud.',
+                      'Backup terenkripsi otomatis setelah data berubah, selama akun Google login dan internet tersedia.',
                     ),
                   ),
                   Padding(

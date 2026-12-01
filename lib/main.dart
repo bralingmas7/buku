@@ -4,10 +4,13 @@ import 'package:flutter/material.dart';
 
 import 'screens/home_screen.dart';
 import 'services/google_drive_service.dart';
+import 'services/cloud_auto_backup_service.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const BukuUtangApp());
+
+  CloudAutoBackupService.instance.start();
 
   // Restore Google session without delaying offline-first app startup.
   unawaited(

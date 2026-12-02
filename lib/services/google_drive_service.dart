@@ -7,6 +7,8 @@ import 'package:google_sign_in/google_sign_in.dart';
 import 'package:googleapis/drive/v3.dart' as drive;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'session_diagnostic_service.dart';
+
 class GoogleDriveService {
   GoogleDriveService._();
 
@@ -50,19 +52,24 @@ class GoogleDriveService {
   }
 
   Future<void> _initialize() async {
+    await SessionDiagnosticService.instance.record('GOOGLE_INITIALIZE_START');
     await _google.initialize(serverClientId: _serverClientId);
+    await SessionDiagnosticService.instance.record('GOOGLE_INITIALIZE_OK');
 
     _authSubscription ??= _google.authenticationEvents.listen(
       (event) {
         if (event is GoogleSignInAuthenticationEventSignIn) {
+          unawaited(SessionDiagnosticService.instance.record('GOOGLE_AUTH_EVENT', 'SIGN_IN'));
           _restoreDiagnostic = 'AUTH_EVENT_SIGN_IN';
           _setAccount(event.user);
         } else if (event is GoogleSignInAuthenticationEventSignOut) {
+          unawaited(SessionDiagnosticService.instance.record('GOOGLE_AUTH_EVENT', 'SIGN_OUT'));
           _restoreDiagnostic = 'AUTH_EVENT_SIGN_OUT';
           _setAccount(null);
         }
       },
       onError: (Object error, StackTrace stack) {
+        unawaited(SessionDiagnosticService.instance.record('GOOGLE_AUTH_STREAM_ERROR', error.runtimeType.toString()));
         _accountChanges.addError(error, stack);
       },
     );
@@ -97,6 +104,7 @@ class GoogleDriveService {
   }
 
   Future<GoogleSignInAccount?> _restoreAccountOnce() async {
+    unawaited(SessionDiagnosticService.instance.record('GOOGLE_RESTORE_START'));
     _restoreDiagnostic = 'INITIALIZING';
     await initialize();
 
@@ -106,12 +114,14 @@ class GoogleDriveService {
     }
 
     _restoreDiagnostic = 'ATTEMPTING_LIGHTWEIGHT_AUTH';
+    unawaited(SessionDiagnosticService.instance.record('GOOGLE_LIGHTWEIGHT_ATTEMPT'));
 
     try {
       final attempt = _google.attemptLightweightAuthentication(
       );
 
       if (attempt == null) {
+        unawaited(SessionDiagnosticService.instance.record('GOOGLE_LIGHTWEIGHT_RESULT', 'NOT_AVAILABLE'));
         _restoreDiagnostic = 'LIGHTWEIGHT_NOT_AVAILABLE';
         return null;
       }
@@ -119,14 +129,17 @@ class GoogleDriveService {
       final restored = await attempt;
 
       if (restored == null) {
+        unawaited(SessionDiagnosticService.instance.record('GOOGLE_LIGHTWEIGHT_RESULT', 'NULL_NO_SESSION'));
         _restoreDiagnostic = 'NO_ACTIVE_SESSION';
         return _account;
       }
 
       _setAccount(restored);
+      unawaited(SessionDiagnosticService.instance.record('GOOGLE_LIGHTWEIGHT_RESULT', 'RESTORED'));
       _restoreDiagnostic = 'LIGHTWEIGHT_RESTORED';
       return restored;
     } catch (e) {
+      unawaited(SessionDiagnosticService.instance.record('GOOGLE_LIGHTWEIGHT_ERROR', e.runtimeType.toString()));
       _restoreDiagnostic = 'LIGHTWEIGHT_ERROR: ${e.runtimeType}';
       return null;
     }
@@ -431,7 +444,15 @@ class GoogleDriveService {
       throw Exception('Metode login tidak didukung pada perangkat ini.');
     }
 
-    final account = await _google.authenticate();
+    unawaited(SessionDiagnosticService.instance.record('GOOGLE_MANUAL_AUTH_START'));
+    late final GoogleSignInAccount account;
+    try {
+      account = await _google.authenticate();
+      unawaited(SessionDiagnosticService.instance.record('GOOGLE_MANUAL_AUTH_ACCOUNT_SELECTED'));
+    } catch (e) {
+      unawaited(SessionDiagnosticService.instance.record('GOOGLE_MANUAL_AUTH_ERROR', e.runtimeType.toString()));
+      rethrow;
+    }
 
     final authorizationClient = account.authorizationClient;
     final authorization =
@@ -452,6 +473,7 @@ class GoogleDriveService {
     }
 
     _setAccount(account);
+    unawaited(SessionDiagnosticService.instance.record('GOOGLE_DRIVE_AUTHORIZED'));
     await _preferences.setString(_savedAccountEmailKey, account.email);
     _restoreDiagnostic = 'SESSION_ACTIVE';
 

@@ -13,6 +13,7 @@ import '../services/backup_status.dart';
 import '../services/cloud_auto_backup_service.dart';
 import '../services/google_drive_service.dart';
 import '../services/shop_message_settings.dart';
+import '../services/session_diagnostic_service.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -59,6 +60,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
 
     _restoreGoogleStatus();
+  }
+
+  Future<void> _exportSessionDiagnostic() async {
+    try {
+      final log = await SessionDiagnosticService.instance.readLog();
+
+      if (log.trim().isEmpty) {
+        _message('Belum ada log diagnostik.');
+        return;
+      }
+
+      final now = DateTime.now();
+      final stamp = '${now.year}'
+          '${now.month.toString().padLeft(2, '0')}'
+          '${now.day.toString().padLeft(2, '0')}_'
+          '${now.hour.toString().padLeft(2, '0')}'
+          '${now.minute.toString().padLeft(2, '0')}'
+          '${now.second.toString().padLeft(2, '0')}';
+
+      final result = await FilePicker.saveFile(
+        dialogTitle: 'Ekspor log diagnostik sesi Google',
+        fileName: 'google_session_diagnostic_$stamp.txt',
+        bytes: Uint8List.fromList(utf8.encode(log)),
+        mimeType: 'text/plain',
+      );
+
+      if (result != null) {
+        _message('Log diagnostik berhasil diekspor.');
+      }
+    } catch (e) {
+      _message('Ekspor log diagnostik gagal: $e');
+    }
   }
 
   Future<void> _loadShopSettings() async {
@@ -1202,6 +1235,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                     ),
                   ],
+                  const Divider(height: 24),
+                  const ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(Icons.bug_report_outlined),
+                    title: Text('Diagnostik sesi Google'),
+                    subtitle: Text(
+                      'Pencatatan otomatis setiap aplikasi dibuka. '
+                      'Merekam tahapan pemulihan sesi dan lifecycle aplikasi.',
+                    ),
+                  ),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: _exportSessionDiagnostic,
+                      icon: const Icon(Icons.text_snippet_outlined),
+                      label: const Text('Ekspor log diagnostik (TXT)'),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Log tidak menyimpan token, password, email, atau isi database. '
+                    'Jika aplikasi dihentikan paksa, catatan akhir mungkin tidak sempat dibuat.',
+                    style: TextStyle(fontSize: 12),
+                  ),
                   const SizedBox(height: 8),
                   const Text(
                     'Backup cloud dienkripsi AES-256-GCM sebelum dikirim. '

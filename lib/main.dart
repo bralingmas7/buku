@@ -5,9 +5,11 @@ import 'package:flutter/material.dart';
 import 'screens/home_screen.dart';
 import 'services/google_drive_service.dart';
 import 'services/cloud_auto_backup_service.dart';
+import 'services/session_diagnostic_service.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await SessionDiagnosticService.instance.start();
   runApp(const BukuUtangApp());
 
   CloudAutoBackupService.instance.start();

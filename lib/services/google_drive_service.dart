@@ -29,6 +29,7 @@ class GoogleDriveService {
   final SharedPreferencesAsync _preferences = SharedPreferencesAsync();
   static const String _savedAccountEmailKey = 'google_drive_saved_email';
   Future<void>? _initialization;
+  Future<GoogleSignInAccount?>? _restoreInFlight;
   GoogleSignInAccount? _account;
   StreamSubscription<GoogleSignInAuthenticationEvent>? _authSubscription;
 
@@ -75,6 +76,27 @@ class GoogleDriveService {
       _preferences.getString(_savedAccountEmailKey);
 
   Future<GoogleSignInAccount?> restoreAccount() async {
+    final active = _account;
+    if (active != null) {
+      _restoreDiagnostic = 'SESSION_ACTIVE';
+      return active;
+    }
+
+    final pending = _restoreInFlight;
+    if (pending != null) return pending;
+
+    final future = _restoreAccountOnce();
+    _restoreInFlight = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_restoreInFlight, future)) {
+        _restoreInFlight = null;
+      }
+    }
+  }
+
+  Future<GoogleSignInAccount?> _restoreAccountOnce() async {
     _restoreDiagnostic = 'INITIALIZING';
     await initialize();
 
@@ -87,7 +109,6 @@ class GoogleDriveService {
 
     try {
       final attempt = _google.attemptLightweightAuthentication(
-        reportAllExceptions: true,
       );
 
       if (attempt == null) {
